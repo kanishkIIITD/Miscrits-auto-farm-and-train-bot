@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Personal calibration, logs, and screenshots (specific to your window size/zoom)
+bot_config.json
+bot.log
+captures/
+templates/*.png
+templates/*.jpg
+templates/*.jpeg
+templates/*.bmp
+templates/targets/*.png
+templates/targets/*.jpg
+templates/targets/*.jpeg
+templates/targets/*.bmp
+
+# Temporary diagnostics
+scratch_*.png
+iso_scratch_*.png
