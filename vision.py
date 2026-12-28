@@ -48,6 +48,7 @@ class ScreenAnalysis:
     battle_reason: str
     enemy_name: str
     enemy_name_cleaned: str
+    enemy_rating: Optional[str]
     enemy_hp_pct: Optional[float]
     enemy_hp_cur: Optional[int]
     enemy_hp_max: Optional[int]
@@ -241,16 +242,37 @@ def read_text_ocr(img: np.ndarray, region: Optional[Region], invert: bool = Fals
         return ""
 
 
+_VARIANT_PREFIXES = (
+    "light", "dark", "blighted", "alpha", "shadow", "golden",
+    "shiny", "void", "elder", "prime", "mega", "mini",
+)
+
+
+def _split_variant_prefix(name_nospace: str) -> Tuple[str, str]:
+    """Split a known Miscrit variant prefix (e.g. 'light', 'dark') from a spaceless lowercase name."""
+    for prefix in _VARIANT_PREFIXES:
+        if name_nospace.startswith(prefix) and len(name_nospace) > len(prefix) + 2:
+            return prefix, name_nospace[len(prefix):]
+    return "", name_nospace
+
+
 def fuzzy_match_target(
     cleaned_name: str,
     target_names: List[str],
     threshold: float = 0.72,
 ) -> Tuple[bool, str, float]:
-    """Compare OCR name against target names list using substring, spaceless, and SequenceMatcher."""
+    """Compare OCR name against target names list using variant-safe SequenceMatcher.
+
+    Prevents base species from false-matching variants (e.g. 'Lavarilla' != 'Light Lavarilla',
+    'Dark Flue' != 'Light Flue', 'Light Flue' != 'Flue') while still tolerating OCR typos
+    like 'LightLavarilla', 'Lght Lavarilla', or 'Aquanon'.
+    """
     if not cleaned_name or not target_names:
         return False, "", 0.0
     cand = cleaned_name.lower().strip()
     cand_nospace = cand.replace(" ", "")
+    cand_words = cand.split()
+    c_pref, _c_base = _split_variant_prefix(cand_nospace)
     best_name = ""
     best_score = 0.0
     for target in target_names:
@@ -258,18 +280,29 @@ def fuzzy_match_target(
         if not t:
             continue
         t_nospace = t.replace(" ", "")
-        if t in cand or t_nospace in cand_nospace or (len(cand_nospace) >= 4 and cand_nospace in t_nospace):
+        t_pref, _t_base = _split_variant_prefix(t_nospace)
+        if t_pref != c_pref:
+            if bool(t_pref) != bool(c_pref):
+                # Allow minor OCR typos in the prefix (e.g. 'Lght Lavarilla') only when lengths are close.
+                if abs(len(cand_nospace) - len(t_nospace)) > 2:
+                    continue
+                if t_pref and not cand_nospace.startswith(t_pref[0]):
+                    continue
+                if c_pref and not t_nospace.startswith(c_pref[0]):
+                    continue
+            elif difflib.SequenceMatcher(None, c_pref, t_pref).ratio() < 0.75:
+                continue
+        if t == cand or t_nospace == cand_nospace:
             return True, target.strip(), 1.0
         ratio = max(
             difflib.SequenceMatcher(None, cand, t).ratio(),
             difflib.SequenceMatcher(None, cand_nospace, t_nospace).ratio(),
         )
         # Also compare against sliding word slices for multi-word OCR noise
-        words = cand.split()
         t_words = max(1, len(t.split()))
-        if len(words) > t_words:
-            for i in range(len(words) - t_words + 1):
-                sub = " ".join(words[i : i + t_words])
+        if len(cand_words) > t_words:
+            for i in range(len(cand_words) - t_words + 1):
+                sub = " ".join(cand_words[i : i + t_words])
                 sub_ratio = difflib.SequenceMatcher(None, sub, t).ratio()
                 if sub_ratio > ratio:
                     ratio = sub_ratio
@@ -329,6 +362,91 @@ def estimate_hp_percent(img: np.ndarray, region: Optional[Region]) -> Optional[f
     return float(max(0.0, min(100.0, pct)))
 
 
+RATING_ORDER = ("F", "D", "D+", "C", "C+", "B", "B+", "A", "A+", "S", "S+")
+_RATING_RANK = {r: i for i, r in enumerate(RATING_ORDER)}
+
+
+def rating_meets_min(rating: Optional[str], min_rating: str = "A") -> bool:
+    """Return True if a detected Miscrit rating badge meets or exceeds min_rating."""
+    if not rating:
+        return False
+    r_idx = _RATING_RANK.get(rating.strip().upper())
+    m_idx = _RATING_RANK.get(min_rating.strip().upper(), _RATING_RANK["A"])
+    if r_idx is None:
+        return False
+    return r_idx >= m_idx
+
+
+def resolve_enemy_rating_region(
+    rating_region: Optional[Region],
+    name_region: Optional[Region],
+) -> Optional[Region]:
+    """Return explicit enemy_rating_region or auto-derive it relative to enemy_name_region."""
+    if rating_region and len(rating_region) == 4:
+        return [int(v) for v in rating_region]
+    if name_region and len(name_region) == 4:
+        nx, ny, _nw, _nh = [int(v) for v in name_region]
+        # Bottom-left corner of the enemy portrait relative to enemy_name_region on Miscrits UI
+        return [max(0, nx - 81), max(0, ny + 57), 36, 21]
+    return None
+
+
+def read_enemy_rating(
+    img: np.ndarray,
+    rating_region: Optional[Region] = None,
+    name_region: Optional[Region] = None,
+) -> Optional[str]:
+    """Read the wild Miscrit's rating badge ('S+', 'S', 'A+', 'A', 'B+', 'B', 'C+', 'C', 'D+', 'D').
+
+    Uses Miscrits' signature dark-outlined colored badge letters on the bottom-left of the
+    enemy portrait (Red=A, Orange=S, Green=B, Purple/Magenta=C, Olive-Yellow=D) and detects
+    the matching-color '+' sign on the lower-right side.
+    """
+    reg = resolve_enemy_rating_region(rating_region, name_region)
+    crop = crop_region(img, reg)
+    if crop is None:
+        return None
+    h, w = crop.shape[:2]
+    if w < 18 or h < 10:
+        return None
+
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    lw = max(12, int(w * 0.56))
+    lh_hsv = hsv[:, :lw]
+    gray_l = cv2.cvtColor(crop[:, :lw], cv2.COLOR_BGR2GRAY)
+    near_dark = cv2.dilate((gray_l < 85).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    letter_mask = (lh_hsv[:, :, 1] >= 120) & (lh_hsv[:, :, 2] >= 120) & near_dark
+
+    H = lh_hsv[:, :, 0]
+    counts = {
+        "A": int((letter_mask & ((H <= 6) | (H >= 168))).sum()),       # Red
+        "S": int((letter_mask & (H >= 7) & (H <= 21)).sum()),         # Orange
+        "D": int((letter_mask & (H >= 22) & (H <= 40)).sum()),        # Olive / yellow
+        "B": int((letter_mask & (H >= 42) & (H <= 85)).sum()),        # Green
+        "C": int((letter_mask & (H >= 130) & (H <= 167)).sum()),      # Purple / magenta
+    }
+    best_letter, best_cnt = max(counts.items(), key=lambda kv: kv[1])
+    if best_cnt < 30:
+        return None
+
+    # Check lower-right half for the matching-color '+' sign (excluding main letter right edge).
+    r_start = max(1, min(w - 4, lw - 2))
+    r_hsv = hsv[:, r_start:]
+    r_gray = cv2.cvtColor(crop[:, r_start:], cv2.COLOR_BGR2GRAY)
+    r_dark = cv2.dilate((r_gray < 85).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    r_sat = (r_hsv[:, :, 1] >= 120) & (r_hsv[:, :, 2] >= 120) & r_dark
+    rH = r_hsv[:, :, 0]
+    color_pred = {
+        "A": (rH <= 6) | (rH >= 168),
+        "S": (rH >= 7) & (rH <= 21),
+        "D": (rH >= 22) & (rH <= 40),
+        "B": (rH >= 42) & (rH <= 85),
+        "C": (rH >= 130) & (rH <= 167),
+    }[best_letter]
+    plus_lower = int((r_sat & color_pred)[int(h * 0.42) :, :].sum())
+    return f"{best_letter}+" if plus_lower >= 16 else best_letter
+
+
 def check_target_templates(img: np.ndarray, cfg: BotConfig) -> Tuple[bool, str, float]:
     """Check all template images in templates/targets/ against the captured frame."""
     best_name = ""
@@ -353,12 +471,16 @@ def match_search_object(
     threshold: float = 0.62,
     name: str = "search_object.png",
 ) -> MatchResult:
-    """Match a searchable map object even when the player character partially overlaps it.
+    """Match a searchable map object even with partial character overlap or drifting smoke/glow.
 
     Tries:
       1. Full template (highest confidence when clearly visible).
-      2. Inner core crop (ignores outer background / top plank when character stands beside it).
-      3. Lower body crop (handles character overlapping the upper part of the object).
+      2. Inner core & lower body crops (handles character standing beside/above it).
+      3. Left/right side crops (handles character standing directly in front of the center
+         of the object right after a search/battle — e.g. lava pit center occluded by legs!).
+         Side slices use a stricter floor (max(threshold, 0.76)) and detail check (std >= 20)
+         to prevent false positives on terrain.
+      4. Base sub-crops for tall templates (>=80x80) containing animated smoke/steam/glow.
     """
     best = match_template(img, template, threshold=threshold, name=name)
     if best.found and best.score >= max(threshold, 0.78):
@@ -366,17 +488,56 @@ def match_search_object(
 
     th, tw = template.shape[:2]
     if th >= 24 and tw >= 24:
+        # (y1, y2, x1, x2, label, min_std, min_dim, eff_threshold, rebuild_x, rebuild_y)
+        # Rebuilding the full-template center is critical when a side slice (e.g. :left_edge)
+        # matches beside the character — otherwise the click lands on empty grass outside the
+        # object's hitbox and falls through to ground-walk!
         subcrops = [
-            # (y1, y2, x1, x2, label)
-            (int(th * 0.28), int(th * 0.88), int(tw * 0.22), int(tw * 0.78), f"{name}:core"),
-            (int(th * 0.42), int(th * 0.96), int(tw * 0.14), int(tw * 0.86), f"{name}:lower"),
+            (int(th * 0.28), int(th * 0.88), int(tw * 0.22), int(tw * 0.78), f"{name}:core", 0.0, 12, threshold, True, True),
+            (int(th * 0.42), int(th * 0.96), int(tw * 0.14), int(tw * 0.86), f"{name}:lower", 0.0, 12, threshold, True, True),
         ]
-        for y1, y2, x1, x2, label in subcrops:
+        # Side slices: critical when the player character stands directly in front of the middle.
+        if tw >= 70 and th >= 32:
+            side_thresh = max(threshold, 0.76)
+            subcrops.extend([
+                (0, th, 0, int(tw * 0.42), f"{name}:left", 20.0, 28, side_thresh, True, True),
+                (0, th, int(tw * 0.58), tw, f"{name}:right", 20.0, 28, side_thresh, True, True),
+                (int(th * 0.10), int(th * 0.95), 0, int(tw * 0.35), f"{name}:left_edge", 20.0, 28, side_thresh, True, True),
+                (int(th * 0.10), int(th * 0.95), int(tw * 0.65), tw, f"{name}:right_edge", 20.0, 28, side_thresh, True, True),
+            ])
+        # Base slices for tall templates (>=80x80) that include drifting smoke/steam above a solid base:
+        # rebuild X to the center of the solid base, but keep Y inside the solid base (not up in the smoke).
+        if th >= 80 and tw >= 80:
+            subcrops.extend([
+                (int(th * 0.72), int(th * 0.98), int(tw * 0.18), int(tw * 0.78), f"{name}:base", 18.0, 24, threshold, False, False),
+                (int(th * 0.68), int(th * 0.98), int(tw * 0.10), int(tw * 0.60), f"{name}:base_left", 18.0, 24, threshold, True, False),
+                (int(th * 0.68), int(th * 0.98), int(tw * 0.35), int(tw * 0.88), f"{name}:base_right", 18.0, 24, threshold, True, False),
+            ])
+        for y1, y2, x1, x2, label, min_std, min_dim, eff_thresh, rebuild_x, rebuild_y in subcrops:
             sub = template[y1:y2, x1:x2]
-            if sub.shape[0] < 12 or sub.shape[1] < 12:
+            if sub.shape[0] < min_dim or sub.shape[1] < min_dim:
                 continue
-            res = match_template(img, sub, threshold=threshold, name=label)
-            if res.score > best.score:
+            if min_std > 0.0 and float(np.std(sub)) < min_std:
+                continue
+            res = match_template(img, sub, threshold=eff_thresh, name=label)
+            if rebuild_x or rebuild_y:
+                sub_cx = (x1 + x2) / 2.0
+                sub_cy = (y1 + y2) / 2.0
+                cx = int(round(res.x + (tw / 2.0 - sub_cx))) if rebuild_x else res.x
+                cy = int(round(res.y + (th / 2.0 - sub_cy))) if rebuild_y else res.y
+                # Keep coordinates inside image bounds
+                cx = max(0, min(img.shape[1] - 1, cx))
+                cy = max(0, min(img.shape[0] - 1, cy))
+                res = MatchResult(
+                    name=res.name,
+                    score=res.score,
+                    x=cx,
+                    y=cy,
+                    w=tw if rebuild_x else res.w,
+                    h=th if rebuild_y else res.h,
+                    found=res.found,
+                )
+            if (res.found and not best.found) or (res.found == best.found and res.score > best.score):
                 best = res
     return best
 
@@ -933,6 +1094,7 @@ def analyze_screen(img: np.ndarray, cfg: BotConfig) -> ScreenAnalysis:
         is_your_turn = btn_lit
     raw_name = read_text_ocr(img, cfg.enemy_name_region, invert=cfg.ocr_invert, psm=cfg.ocr_psm) if in_battle else ""
     cleaned_name = clean_ocr_name(raw_name)
+    enemy_rating = read_enemy_rating(img, cfg.enemy_rating_region, cfg.enemy_name_region) if in_battle else None
 
     is_target = False
     target_reason = ""
@@ -954,6 +1116,10 @@ def analyze_screen(img: np.ndarray, cfg: BotConfig) -> ScreenAnalysis:
                 if name_hit:
                     is_target = True
                     target_reason = f"OCR '{cleaned_name}' -> '{matched_name}' ({match_score:.2f})"
+                # 3) Opt-in: catch any wild Miscrit meeting the minimum rating badge (e.g. A, A+, S, S+)
+                elif cfg.catch_high_rating and rating_meets_min(enemy_rating, cfg.min_catch_rating):
+                    is_target = True
+                    target_reason = f"rating '{enemy_rating}' >= '{cfg.min_catch_rating}'"
                 elif tpl_name:
                     target_reason = f"no match (best tpl '{tpl_name}' {tpl_score:.2f})"
                 elif cleaned_name:
@@ -966,6 +1132,7 @@ def analyze_screen(img: np.ndarray, cfg: BotConfig) -> ScreenAnalysis:
         battle_reason=battle_reason,
         enemy_name=raw_name,
         enemy_name_cleaned=cleaned_name,
+        enemy_rating=enemy_rating,
         enemy_hp_pct=enemy_hp_pct,
         enemy_hp_cur=enemy_hp_cur,
         enemy_hp_max=enemy_hp_max,
@@ -1003,6 +1170,10 @@ def annotate_preview(img: np.ndarray, cfg: BotConfig, analysis: Optional[ScreenA
         cv2.putText(canvas, label, (x + 10, y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
     _draw_reg(cfg.enemy_name_region, (255, 200, 0), "Enemy Name")
+    rat_reg = resolve_enemy_rating_region(cfg.enemy_rating_region, cfg.enemy_name_region)
+    if rat_reg:
+        rat_lbl = f"Rating: {analysis.enemy_rating}" if (analysis and analysis.enemy_rating) else "Rating"
+        _draw_reg(rat_reg, (255, 80, 220), rat_lbl)
     hp_label = "Enemy HP"
     if analysis and analysis.enemy_hp_pct is not None:
         hp_label = f"Enemy HP: {analysis.enemy_hp_pct:.0f}%"

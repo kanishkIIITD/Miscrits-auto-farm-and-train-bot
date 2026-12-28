@@ -299,6 +299,37 @@ class MiscritsBot:
                 self._sleep(self.cfg.popup_delay)
                 return True
         if analysis.has_continue_popup:
+            # Wait briefly for the XP bar animation to finish so a newly trainable Miscrit's
+            # "Ready to train" text appears BEFORE we click Continue (avoids waiting a whole extra battle!).
+            if (
+                self.cfg.auto_train_enabled
+                and self.cfg.train_trigger_mode in ("post_battle", "any")
+                and self.cfg.has_template(self.cfg.template_post_battle_ready)
+                and not analysis.post_battle_ready_slots
+            ):
+                self._log("Waiting for post-battle XP animation to finish before checking Ready-to-Train...", "INFO")
+                wait_deadline = time.time() + 2.4
+                while time.time() < wait_deadline:
+                    if not self._sleep(0.25):
+                        return True
+                    p_img, p_origin = self._grab()
+                    if p_img is None:
+                        continue
+                    p_analysis = analyze_screen(p_img, self.cfg)
+                    if not p_analysis.has_continue_popup:
+                        # Popup was already closed (e.g. manually)
+                        return True
+                    img, origin, analysis = p_img, p_origin, p_analysis
+                    if p_analysis.post_battle_ready_slots:
+                        # Brief extra settle in case another trainee slot finishes animating right after
+                        if self._sleep(0.35):
+                            p_img2, p_origin2 = self._grab()
+                            if p_img2 is not None:
+                                p_analysis2 = analyze_screen(p_img2, self.cfg)
+                                if p_analysis2.has_continue_popup and len(p_analysis2.post_battle_ready_slots) >= len(p_analysis.post_battle_ready_slots):
+                                    img, origin, analysis = p_img2, p_origin2, p_analysis2
+                        break
+
             # Capture post-battle level-up indicator BEFORE dismissing Continue!
             if (
                 self.cfg.auto_train_enabled
@@ -686,8 +717,9 @@ class MiscritsBot:
         else:
             hp_str = "n/a"
         catch_str = f" | Catch: {analysis.catch_chance_pct:.0f}%" if analysis.catch_chance_pct is not None else ""
+        rating_str = f" | Rating: {analysis.enemy_rating}" if analysis.enemy_rating else ""
         self._log(
-            f"Encounter #{self.stats.encounters}: {enemy_label} | HP: {hp_str}{catch_str} | {analysis.battle_reason}",
+            f"Encounter #{self.stats.encounters}: {enemy_label}{rating_str} | HP: {hp_str}{catch_str} | {analysis.battle_reason}",
             "INFO",
         )
 
@@ -1059,8 +1091,14 @@ class MiscritsBot:
         if not self.cfg.main_attack_btn:
             self.pause("Main Attack button not set for Defeat mode.")
             return
+        import difflib
+
         self._set_state("DEFEATING")
-        for turn in range(1, self.cfg.max_defeat_turns + 1):
+        current_label = enemy_label
+        turns_on_current = 0
+        max_turns = max(1, self.cfg.max_defeat_turns)
+
+        while turns_on_current < max_turns:
             if self._stop_event.is_set() or not self._wait_if_paused():
                 return
             img, origin = self._grab()
@@ -1071,15 +1109,15 @@ class MiscritsBot:
                 self._dismiss_popups(img, origin, analysis)
                 self.stats.defeated += 1
                 self._emit_stats()
-                self._log(f"Defeated {enemy_label}.", "INFO")
+                self._log(f"Defeated {current_label}.", "INFO")
                 return
             if not analysis.in_battle:
                 self.stats.defeated += 1
                 self._emit_stats()
-                self._log(f"Defeated {enemy_label}.", "INFO")
+                self._log(f"Defeated {current_label}.", "INFO")
                 return
 
-            # Only attack when it is genuinely our turn (buttons brightly lit / your_turn.png matched)!
+            # Only inspect/attack when it is genuinely our turn (buttons brightly lit / your_turn.png matched)!
             if not analysis.is_your_turn:
                 self._set_state("WAITING_TURN")
                 ready_img, ready_origin, ready_analysis = self._wait_for_battle_ready(timeout=5.5)
@@ -1090,21 +1128,105 @@ class MiscritsBot:
                     self._dismiss_popups(img, origin, analysis)
                     self.stats.defeated += 1
                     self._emit_stats()
-                    self._log(f"Defeated {enemy_label}.", "INFO")
+                    self._log(f"Defeated {current_label}.", "INFO")
                     return
                 if not analysis.in_battle:
                     self.stats.defeated += 1
                     self._emit_stats()
-                    self._log(f"Defeated {enemy_label}.", "INFO")
+                    self._log(f"Defeated {current_label}.", "INFO")
                     return
                 if not analysis.is_your_turn:
-                    self._log(f"Waiting for turn on {enemy_label} (buttons still dimmed)...", "INFO")
+                    self._log(f"Waiting for turn on {current_label} (buttons still dimmed)...", "INFO")
                     if not self._sleep(0.5):
                         return
                     continue
 
+            # Multi-enemy battle guard: re-check target & enemy name EVERY turn in case a 2nd/3rd
+            # wild Miscrit swapped in after the previous one fainted (e.g. Budillo -> Lavarilla)!
+            new_name = analysis.enemy_name_cleaned
+            name_changed = False
+            if new_name and current_label and current_label != "(unreadable)":
+                sim = difflib.SequenceMatcher(
+                    None, new_name.lower().replace(" ", ""), current_label.lower().replace(" ", "")
+                ).ratio()
+                if sim < 0.65:
+                    name_changed = True
+
+            if name_changed:
+                # Wait briefly so the new enemy's nameplate/HP/Catch % settle, then re-analyze once.
+                if not self._sleep(0.35):
+                    return
+                settle_img, settle_origin = self._grab()
+                if settle_img is not None:
+                    settle_analysis = analyze_screen(settle_img, self.cfg)
+                    if settle_analysis.in_battle:
+                        img, origin, analysis = settle_img, settle_origin, settle_analysis
+                        new_name = analysis.enemy_name_cleaned or new_name
+
+            if analysis.is_target:
+                target_label = analysis.enemy_name_cleaned or new_name or current_label
+                self.stats.targets_found += 1
+                self._emit_stats()
+                self._log(
+                    f"TARGET APPEARED MID-BATTLE! {analysis.target_match_reason}",
+                    "SUCCESS",
+                )
+                self._save_snapshot(img, "target", target_label)
+                if self.cfg.sound_alerts:
+                    play_alert("target")
+                self._catch_target(target_label)
+                return
+
+            if name_changed and new_name:
+                self.stats.encounters += 1
+                self._emit_stats()
+                hp_str = (
+                    f"{analysis.enemy_hp_cur}/{analysis.enemy_hp_max} ({analysis.enemy_hp_pct:.0f}%)"
+                    if (analysis.enemy_hp_cur is not None and analysis.enemy_hp_max is not None)
+                    else (f"{analysis.enemy_hp_pct:.0f}%" if analysis.enemy_hp_pct is not None else "n/a")
+                )
+                catch_str = f" | Catch: {analysis.catch_chance_pct:.0f}%" if analysis.catch_chance_pct is not None else ""
+                rating_str = f" | Rating: {analysis.enemy_rating}" if analysis.enemy_rating else ""
+                self._log(
+                    f"Defeated {current_label}. Next enemy in battle: {new_name}{rating_str} | HP: {hp_str}{catch_str}",
+                    "INFO",
+                )
+                current_label = new_name
+                turns_on_current = 0
+            elif (
+                not new_name
+                and not self.cfg.catch_all
+                and self.cfg.pause_on_unreadable_name
+                and self.cfg.enemy_name_region is not None
+            ):
+                # Re-check once so a brief slide-in animation doesn't cause a false pause.
+                if not self._sleep(0.4):
+                    return
+                re_img, _ = self._grab()
+                if re_img is not None:
+                    re_analysis = analyze_screen(re_img, self.cfg)
+                    if re_analysis.in_battle and re_analysis.is_target:
+                        t_label = re_analysis.enemy_name_cleaned or "(target)"
+                        self.stats.targets_found += 1
+                        self._emit_stats()
+                        self._log(f"TARGET APPEARED MID-BATTLE! {re_analysis.target_match_reason}", "SUCCESS")
+                        self._save_snapshot(re_img, "target", t_label)
+                        if self.cfg.sound_alerts:
+                            play_alert("target")
+                        self._catch_target(t_label)
+                        return
+                    if re_analysis.in_battle and not re_analysis.enemy_name_cleaned:
+                        self._save_snapshot(re_img, "unreadable")
+                        if self.cfg.sound_alerts:
+                            play_alert("warn")
+                        self.pause(
+                            "New enemy name became unreadable mid-battle. Check screen before attacking (F7/F8)."
+                        )
+                        return
+
+            turns_on_current += 1
             self._set_state("DEFEATING")
-            self._log(f"Attacking {enemy_label} (turn {turn}/{self.cfg.max_defeat_turns})...", "INFO")
+            self._log(f"Attacking {current_label} (turn {turns_on_current}/{max_turns})...", "INFO")
             self._click_rel(self.cfg.main_attack_btn[0], self.cfg.main_attack_btn[1], origin, "Main Attack")
 
             # Wait for the real turn cycle (dim -> brighten back up) instead of blind sleep!
@@ -1115,15 +1237,15 @@ class MiscritsBot:
                 self._dismiss_popups(after_img, after_origin, after_analysis)
                 self.stats.defeated += 1
                 self._emit_stats()
-                self._log(f"Defeated {enemy_label}.", "INFO")
+                self._log(f"Defeated {current_label}.", "INFO")
                 return
             if not after_analysis.in_battle:
                 self.stats.defeated += 1
                 self._emit_stats()
-                self._log(f"Defeated {enemy_label}.", "INFO")
+                self._log(f"Defeated {current_label}.", "INFO")
                 return
 
-        self.pause(f"Reached max defeat turns ({self.cfg.max_defeat_turns}) against {enemy_label}.")
+        self.pause(f"Reached max defeat turns ({max_turns}) against {current_label}.")
 
     # ------------------------------------------------------------------ Auto-Train (Teammates)
     def _should_run_auto_train(self, analysis: ScreenAnalysis) -> bool:

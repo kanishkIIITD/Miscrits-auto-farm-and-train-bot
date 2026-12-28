@@ -15,11 +15,13 @@ Built purely on **screenshots, OpenCV template matching, Tesseract OCR, and Win3
   - Leave Miscrits **open behind** your other windows (do **not** minimize to the taskbar).
 - **Drift-Proof Object Search:**
   - Tracks your searchable map object visually (`templates/search_object.png`) even if the camera moves.
-  - Uses automatic **core** and **lower-body** sub-crops so searching keeps working when your character stands in front of or overlaps the object.
+  - Uses automatic **core**, **lower-body**, **left/right edge**, and **base** sub-crops (reconstructing the full-template center) so searching keeps working when your character stands in front of the object or when templates include drifting smoke/glow.
   - Also supports fixed multi-spot coordinate cycling with per-spot cooldown tracking.
-- **Smart Encounter Detection & OCR:**
-  - Waits until the battle intro slide-in finishes and your ability buttons brighten (`mean HSV V >= 175`) before reading the enemy name, HP, or clicking—preventing wasted clicks on dimmed/locked buttons.
-  - Matches **target template images** (`templates/targets/*.png`) first, then **Tesseract 5 OCR** (~2x clean grayscale) with spaceless fuzzy matching.
+- **Smart Encounter Detection, Variant Safety & OCR:**
+  - Waits until the battle intro slide-in finishes and your ability buttons brighten (`mean HSV V >= 175`) before reading the enemy name, HP, rating, or clicking—preventing wasted clicks on dimmed/locked buttons.
+  - Re-checks the enemy name, rating, and target rules **every turn** in multi-enemy battles so a target appearing in slot 2+ is caught instead of defeated.
+  - Matches **target template images** (`templates/targets/*.png`) first, then **Tesseract 5 OCR** (~2x clean grayscale) with variant-safe fuzzy matching (so base species like `Lavarilla` don't false-match `Light Lavarilla`).
+  - **Opt-In High-Rating Auto-Catch:** Reads the enemy's rating badge (`B`, `B+`, `A`, `A+`, `S`, `S+`, etc.) from the bottom-left portrait corner (auto-located from `Enemy Name` or calibrated via `Enemy Rating Badge`) and captures any non-target meeting your chosen minimum rating (e.g. `≥ A` catches `A`, `A+`, `S`, `S+`).
   - Pauses and alerts if an enemy name is unreadable during a hunt so you never accidentally flee from a rare or legendary spawn.
 - **EV & KO-Risk Smart Capture (Platinum-Safe):**
   - Reads exact `cur/max` HP (cross-checked against HSV bar fill %) and the live **`XX%`** catch-chance pill directly below `Capture!` (or from an optional calibrated region).
@@ -31,13 +33,13 @@ Built purely on **screenshots, OpenCV template matching, Tesseract OCR, and Win3
   - Confirms Miscrits' flee dialog (`flee_confirm.png` → `Yes`) and polls until battle fully exits before returning to search—avoiding accidental overworld clicks that walk your character away.
   - Supports **Defeat** mode for XP/Gold grinding alongside **Flee** mode for fast rare hunting.
 - **Auto-Train Teammates (Opt-In, Platinum-Safe):**
-  - Recommended **Post-Battle `Continue` trigger**: checks the static `READY TO TRAIN` indicator (`post_battle_ready.png`) inside either **1 whole region** (checks all trainee slots) or **per-slot regions** (only opens the exact slot(s) that leveled up).
+  - Recommended **Post-Battle `Continue` trigger**: waits briefly for the XP bar animation to finish, then checks the static `READY TO TRAIN` indicator (`post_battle_ready.png`) inside either **1 whole region** (checks all trainee slots) or **per-slot regions** (only opens the exact slot(s) that leveled up).
   - Also supports color-verified `train_ready.png` HUD button detection and periodic `Every N Battles` checks, gated so it never reopens `Train` twice without a battle in between.
   - Clicks **only** color-verified, un-dimmed `train_action.png` (`TRAIN NOW`)—never blind coordinates, preventing accidental Platinum/Rebonus clicks or dimmed-button loops behind modals.
   - Drains chained popups (`Level-Up → Stats → Evolution → New Ability → Continue`) using `train_ok.png`, `train_move_ok.png`, `continue_btn.png`, and a strict OCR fallback (`Continue` / `OK` / `Awesome` / `Close` on light blue-gray bevel buttons).
 - **GUI & Diagnostics:**
-  - 4-tab dark-themed Tkinter app (`Hunt & Control`, `Calibrate UI`, `Settings`, `Vision Test`).
-  - One-click fullscreen calibration overlays, **Dry-Run** mode, **Test Click #1**, live **Vision Test** annotated previews, sound alerts, timestamped screenshots in `captures/`, and rolling logs in `bot.log`.
+  - 4-tab dark-themed Tkinter app (`Hunt & Control`, `Calibrate UI`, `Settings`, `Vision Test`) with scrollable tabs and a pinned **Save Settings** bar.
+  - One-click fullscreen calibration overlays, **Dry-Run** mode, **Test Click #1** (uses live `search_object.png` match when configured), live **Vision Test** annotated previews, sound alerts, timestamped screenshots in `captures/`, and rolling logs in `bot.log`.
 
 ---
 

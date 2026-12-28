@@ -46,6 +46,7 @@ class BotConfig:
     # Inspection regions (window-relative [x, y, w, h])
     enemy_name_region: Optional[Region] = None
     enemy_hp_region: Optional[Region] = None
+    enemy_rating_region: Optional[Region] = None  # Optional; auto-derived from enemy_name_region when unset
     player_hp_region: Optional[Region] = None
     catch_chance_region: Optional[Region] = None
     battle_indicator_region: Optional[Region] = None
@@ -79,6 +80,8 @@ class BotConfig:
     # Target rules
     target_names: List[str] = field(default_factory=list)
     catch_all: bool = False
+    catch_high_rating: bool = False         # Opt-in: also catch any wild Miscrit with rating >= min_catch_rating
+    min_catch_rating: str = "A"             # "B", "B+", "A", "A+", "S", or "S+"
     ocr_fuzzy_threshold: float = 0.72
     non_target_action: str = "flee"  # "flee" or "defeat"
     pause_on_unreadable_name: bool = True
@@ -163,11 +166,13 @@ class BotConfig:
         elif self.non_target_action == "defeat":
             if not self.main_attack_btn:
                 issues.append("Set Main Attack Button point to defeat non-targets.")
-        if not self.catch_all and not self.target_names and not self.list_target_templates():
-            issues.append("Add target Miscrit name(s), add target template image(s), or enable 'Catch All'.")
+        if not self.catch_all and not self.catch_high_rating and not self.target_names and not self.list_target_templates():
+            issues.append("Add target Miscrit name(s), add target template image(s), enable 'Catch rating >=', or enable 'Catch All'.")
+        if self.catch_high_rating and not self.enemy_rating_region and not self.enemy_name_region:
+            issues.append("Catch High Rating is enabled: set Enemy Name Region (auto-locates badge) or Enemy Rating Badge Region.")
         if self.use_weak_attack and not self.weak_attack_btn:
             issues.append("Weak Attack is enabled, but Weak Attack Button point is not set.")
-        if not self.catch_all and not self.enemy_name_region and not self.list_target_templates():
+        if not self.catch_all and not self.catch_high_rating and not self.enemy_name_region and not self.list_target_templates():
             issues.append("Set Enemy Name OCR Region (or add target template images) so the bot knows what spawned.")
         if (
             not self.battle_indicator_region

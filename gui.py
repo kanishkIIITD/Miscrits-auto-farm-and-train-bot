@@ -126,6 +126,8 @@ class MiscritsBotGUI:
         self.var_dry_run = tk.BooleanVar(value=False)
         self.var_bg_mode = tk.BooleanVar(value=self.cfg.background_mode)
         self.var_catch_all = tk.BooleanVar(value=self.cfg.catch_all)
+        self.var_catch_high_rating = tk.BooleanVar(value=self.cfg.catch_high_rating)
+        self.var_min_catch_rating = tk.StringVar(value=self.cfg.min_catch_rating)
         self.var_non_target = tk.StringVar(value=self.cfg.non_target_action)
         self.var_use_weak = tk.BooleanVar(value=self.cfg.use_weak_attack)
         self.var_pause_unreadable = tk.BooleanVar(value=self.cfg.pause_on_unreadable_name)
@@ -264,6 +266,33 @@ class MiscritsBotGUI:
         self.lbl_target_tpl_count = tk.Label(action_row, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 8))
         self.lbl_target_tpl_count.pack(side=tk.RIGHT)
 
+        rating_row = tk.Frame(target_frame, bg=CARD)
+        rating_row.pack(fill=tk.X, pady=(6, 0))
+        tk.Checkbutton(
+            rating_row,
+            text="Also catch any non-target with rating ≥",
+            variable=self.var_catch_high_rating,
+            bg=CARD,
+            fg=TEXT,
+            selectcolor=PANEL,
+            activebackground=CARD,
+            activeforeground=TEXT,
+        ).pack(side=tk.LEFT)
+        ttk.Combobox(
+            rating_row,
+            textvariable=self.var_min_catch_rating,
+            values=("B", "B+", "A", "A+", "S", "S+"),
+            state="readonly",
+            width=5,
+        ).pack(side=tk.LEFT, padx=(6, 8))
+        tk.Label(
+            rating_row,
+            text="(e.g. A catches A, A+, S, S+; auto-detects badge from Enemy Name)",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT)
+
         # Control buttons
         ctrl = ttk.Frame(self.tab_hunt, style="Panel.TFrame")
         ctrl.pack(fill=tk.X, pady=(0, 8))
@@ -359,6 +388,7 @@ class MiscritsBotGUI:
         region_defs = [
             ("enemy_name_region", "Enemy Name (OCR)", "Drag tightly around the wild Miscrit's name text"),
             ("enemy_hp_region", "Enemy HP Bar", "Drag tightly inside the wild Miscrit's colored HP bar"),
+            ("enemy_rating_region", "Enemy Rating Badge (opt.)", "Drag tightly around the A/A+/S/S+ badge on portrait corner (auto-located from Enemy Name if unset)"),
             ("catch_chance_region", "Catch Chance % (opt.)", "Drag tightly around the 'XX%' pill right below Capture! (optional — auto-detected if unset)"),
             ("player_hp_region", "Player HP Bar (opt.)", "Drag tightly inside your Miscrit's colored HP bar"),
             ("battle_indicator_region", "Battle Check Area (opt.)", "Optional box where battle_indicator.png appears"),
@@ -486,7 +516,39 @@ class MiscritsBotGUI:
 
     # ------------------------------------------------------------------ Tab 3: Settings
     def _build_settings_tab(self) -> None:
-        grid = tk.Frame(self.tab_settings, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
+        # Keep Save Settings / Open Templates Folder pinned at the bottom so they are always visible.
+        btn_row = ttk.Frame(self.tab_settings, style="Panel.TFrame")
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        ttk.Button(btn_row, text="Save Settings", style="Accent.TButton", command=self._save_from_ui).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="Open Templates Folder", command=lambda: self._open_folder(TEMPLATES_DIR)).pack(side=tk.LEFT, padx=(8, 0))
+
+        scroll_host = ttk.Frame(self.tab_settings, style="Panel.TFrame")
+        scroll_host.pack(fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(scroll_host, bg=PANEL, highlightthickness=0)
+        vsb = ttk.Scrollbar(scroll_host, orient=tk.VERTICAL, command=canvas.yview)
+        inner = ttk.Frame(canvas, style="Panel.TFrame")
+        win_id = canvas.create_window((0, 0), window=inner, anchor=tk.NW)
+
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def _on_mousewheel(event: tk.Event) -> None:
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        def _bind_wheel(_e: tk.Event) -> None:
+            canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        def _unbind_wheel(_e: tk.Event) -> None:
+            canvas.unbind_all("<MouseWheel>")
+
+        canvas.bind("<Enter>", _bind_wheel)
+        canvas.bind("<Leave>", _unbind_wheel)
+
+        grid = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=12)
         grid.pack(fill=tk.X, pady=(0, 10))
 
         fields = [
@@ -539,8 +601,8 @@ class MiscritsBotGUI:
                 bg=CARD, fg=TEXT, selectcolor=PANEL, activebackground=CARD, activeforeground=TEXT,
             ).pack(side=tk.LEFT, padx=(0, 12))
 
-        opts = tk.Frame(self.tab_settings, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
-        opts.pack(fill=tk.X, pady=(0, 10))
+        opts = tk.Frame(inner, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
+        opts.pack(fill=tk.X, pady=(0, 6))
         checks = [
             ("Use Weak Attack before capturing", self.var_use_weak),
             ("Pause & alert if enemy name is unreadable (prevents fleeing a rare!)", self.var_pause_unreadable),
@@ -555,11 +617,6 @@ class MiscritsBotGUI:
                 opts, text=text, variable=var,
                 bg=CARD, fg=TEXT, selectcolor=PANEL, activebackground=CARD, activeforeground=TEXT,
             ).pack(anchor=tk.W, pady=2)
-
-        btn_row = ttk.Frame(self.tab_settings, style="Panel.TFrame")
-        btn_row.pack(fill=tk.X)
-        ttk.Button(btn_row, text="Save Settings", style="Accent.TButton", command=self._save_from_ui).pack(side=tk.LEFT)
-        ttk.Button(btn_row, text="Open Templates Folder", command=lambda: self._open_folder(TEMPLATES_DIR)).pack(side=tk.LEFT, padx=(8, 0))
 
     # ------------------------------------------------------------------ Tab 4: Vision Test
     def _build_vision_tab(self) -> None:
@@ -615,6 +672,8 @@ class MiscritsBotGUI:
         self.cfg.window_title = self.var_window.get().strip()
         self.cfg.target_names = self._parse_targets()
         self.cfg.catch_all = bool(self.var_catch_all.get())
+        self.cfg.catch_high_rating = bool(self.var_catch_high_rating.get())
+        self.cfg.min_catch_rating = self.var_min_catch_rating.get().strip().upper() or "A"
         self.cfg.non_target_action = self.var_non_target.get()
         self.cfg.use_weak_attack = bool(self.var_use_weak.get())
         self.cfg.pause_on_unreadable_name = bool(self.var_pause_unreadable.get())
@@ -802,19 +861,59 @@ class MiscritsBotGUI:
         self._refresh_calibration_labels()
 
     def _test_click_spot1(self) -> None:
-        if not self.cfg.search_spots:
-            messagebox.showinfo("No Search Spot", "Add a Search Spot first.")
-            return
         win = self._get_selected_window()
         if self.cfg.window_title.strip() and win is None:
             messagebox.showwarning("Window Not Found", f"Could not find '{self.cfg.window_title}'.")
             return
-        spot = self.cfg.search_spots[0]
-        if bool(self.var_bg_mode.get()) and win is not None:
+        use_bg = bool(self.var_bg_mode.get()) and win is not None
+        spot = self.cfg.search_spots[0] if self.cfg.search_spots else None
+        click_label = "Search Spot #1"
+
+        # When search_object.png is configured, test clicking the LIVE template match
+        # (which tracks the scrolling camera and matches what the bot actually clicks!).
+        if self.cfg.has_template(self.cfg.template_search_object):
+            img = None
+            if use_bg:
+                img, _ = capture_window(win, background=True)
+            else:
+                self.root.withdraw()
+                self.root.update()
+                time.sleep(0.18)
+                try:
+                    img, _ = capture_window(win, background=False)
+                finally:
+                    self.root.deiconify()
+                    self.root.lift()
+            if img is not None:
+                cfg = self._sync_ui_to_config()
+                analysis = analyze_screen(img, cfg)
+                so = analysis.template_scores.get("search_object")
+                if so and so.found:
+                    spot = [so.x, so.y]
+                    click_label = f"{so.name} (score={so.score:.2f})"
+                else:
+                    score_txt = f"{so.score:.2f}" if so else "n/a"
+                    self._append_log(
+                        "WARN",
+                        f"search_object.png not matched on live screen (best={score_txt}); "
+                        f"cannot test template click (avoiding stale fixed spot).",
+                    )
+                    messagebox.showwarning(
+                        "Search Object Not Found",
+                        f"search_object.png was not found (best score {score_txt}).\n"
+                        "Check Vision Test to see why before clicking.",
+                    )
+                    return
+
+        if spot is None:
+            messagebox.showinfo("No Search Spot", "Add a Search Spot or capture search_object.png first.")
+            return
+
+        if use_bg and win is not None:
             ok = click_window_background(win.hwnd, spot[0], spot[1], hover_delay=0.18, hold_delay=0.12)
             self._append_log(
                 "INFO" if ok else "WARN",
-                f"[BG] Test clicked Search Spot #1 rel=({spot[0]}, {spot[1]}) hwnd={win.hwnd} ok={ok}.",
+                f"[BG] Test clicked {click_label} rel=({spot[0]}, {spot[1]}) hwnd={win.hwnd} ok={ok}.",
             )
             return
         import pyautogui
@@ -834,7 +933,7 @@ class MiscritsBotGUI:
             pyautogui.mouseDown(sx, sy, button="left")
             time.sleep(0.12)
             pyautogui.mouseUp(sx, sy, button="left")
-            self._append_log("INFO", f"Test clicked Search Spot #1 rel=({spot[0]}, {spot[1]}) screen=({sx}, {sy}).")
+            self._append_log("INFO", f"Test clicked {click_label} rel=({spot[0]}, {spot[1]}) screen=({sx}, {sy}).")
         finally:
             time.sleep(0.25)
             self.root.deiconify()
@@ -952,7 +1051,7 @@ class MiscritsBotGUI:
         lines = [
             f"Window: {win.title if win else 'Primary Screen'} ({img.shape[1]}x{img.shape[0]})",
             f"In Battle: {analysis.in_battle} ({analysis.battle_reason})  |  Your Turn Ready: {analysis.is_your_turn}",
-            f"Enemy Name OCR (raw): '{analysis.enemy_name}'  |  (cleaned): '{analysis.enemy_name_cleaned}'",
+            f"Enemy Name OCR (raw): '{analysis.enemy_name}'  |  (cleaned): '{analysis.enemy_name_cleaned}'  |  Rating: {analysis.enemy_rating or 'Not detected'}",
             f"Enemy HP: {hp_line}  |  Catch Chance: {f'{analysis.catch_chance_pct:.0f}%' if analysis.catch_chance_pct is not None else 'Not visible'}",
             f"Player HP: {f'{analysis.player_hp_pct:.1f}%' if analysis.player_hp_pct is not None else 'Not set'}",
             f"Is Target: {analysis.is_target} ({analysis.target_match_reason})",
